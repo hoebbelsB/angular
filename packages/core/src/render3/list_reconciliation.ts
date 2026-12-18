@@ -56,6 +56,10 @@ export abstract class LiveCollection<T, V> {
 
 /**
  * 1: same item, nothing to update; -1: same item, value identity changed; 0: different items.
+ *
+ * This is the per-item part of the scans below. It is a separate, tiny function on purpose: it
+ * gets optimized by the JS engine after a few hundred calls, so even the very first scans of a
+ * collection mostly run optimized code.
  */
 function valuesMatching<V>(
   liveIdx: number,
@@ -64,15 +68,114 @@ function valuesMatching<V>(
   newValue: V,
   trackBy: TrackByFunction<V>,
 ): number {
-  if (liveIdx === newIdx && Object.is(liveValue, newValue)) {
+  const sameValue = Object.is(liveValue, newValue);
+  if (sameValue && liveIdx === newIdx) {
     // matching and no value identity to update
     return 1;
   } else if (Object.is(trackBy(liveIdx, liveValue), trackBy(newIdx, newValue))) {
-    // matching but requires value identity update
-    return -1;
+    // matching, the value identity needs an update unless only the index changed
+    return sameValue ? 1 : -1;
   }
 
   return 0;
+}
+
+/**
+ * Consumes the items matching at the end of both collections, down to `startIdx` (inclusive).
+ * Returns the number of matched items.
+ */
+function matchFromEnd<T, V>(
+  liveCollection: LiveCollection<T, V>,
+  newItems: V[],
+  trackByFn: TrackByFunction<V>,
+  startIdx: number,
+  liveEndIdx: number,
+  newEndIdx: number,
+): number {
+  const initialLiveEndIdx = liveEndIdx;
+  while (liveEndIdx >= startIdx && newEndIdx >= startIdx) {
+    const newValue = newItems[newEndIdx];
+    const matching = valuesMatching(
+      liveEndIdx,
+      liveCollection.at(liveEndIdx),
+      newEndIdx,
+      newValue,
+      trackByFn,
+    );
+    if (matching === 0) {
+      break;
+    }
+    if (matching < 0) {
+      liveCollection.updateValue(liveEndIdx, newValue);
+    }
+    liveEndIdx--;
+    newEndIdx--;
+  }
+  return initialLiveEndIdx - liveEndIdx;
+}
+
+const EDGE_NONE = 0;
+const EDGE_SWAPPED = 1;
+const EDGE_MOVED = 2;
+const EDGE_REMOVED = 3;
+
+/**
+ * Looks at the ends of the unmatched part `live[start..liveEnd]` vs `new[start..newEnd]` (the items
+ * at `start` and at the ends are known not to match) and applies a swap or a single move if that is
+ * a minimal operation.
+ *
+ * @returns `EDGE_SWAPPED` when the live start and end items were swapped, `EDGE_MOVED` when the
+ *     live end item was moved to the start, `EDGE_REMOVED` when the live start item looks removed
+ *     (nothing is done, the caller parks it) and `EDGE_NONE` otherwise.
+ */
+function reconcileEdges<T, V>(
+  liveCollection: LiveCollection<T, V>,
+  newItems: V[],
+  trackByFn: TrackByFunction<V>,
+  startIdx: number,
+  liveEndIdx: number,
+  newEndIdx: number,
+  parked: Map<unknown, T> | undefined,
+): number {
+  const newStartValue = newItems[startIdx];
+  const liveStartKey = trackByFn(startIdx, liveCollection.at(startIdx));
+  const newStartKey = trackByFn(startIdx, newStartValue);
+  const liveEndKey = trackByFn(liveEndIdx, liveCollection.at(liveEndIdx));
+  // The live end item is the new start item: moving it is minimal only if another item is
+  // confirmed to stay, otherwise the window solve handles it.
+  if (Object.is(newStartKey, liveEndKey) && startIdx < newEndIdx) {
+    const newEndValue = newItems[newEndIdx];
+    const newSecondKey = trackByFn(startIdx + 1, newItems[startIdx + 1]);
+    if (Object.is(trackByFn(newEndIdx, newEndValue), liveStartKey)) {
+      // swap on both ends: minimal if the ends are adjacent or the item after the start stays
+      if (
+        liveEndIdx - startIdx === 1 ||
+        Object.is(trackByFn(startIdx + 1, liveCollection.at(startIdx + 1)), newSecondKey)
+      ) {
+        liveCollection.swap(startIdx, liveEndIdx);
+        liveCollection.updateValue(liveEndIdx, newEndValue);
+        liveCollection.updateValue(startIdx, newStartValue);
+        return EDGE_SWAPPED;
+      }
+    } else if (Object.is(liveStartKey, newSecondKey)) {
+      // the live end item moves forward, the live start item stays right after it
+      liveCollection.move(liveEndIdx, startIdx);
+      liveCollection.updateValue(startIdx, newStartValue);
+      return EDGE_MOVED;
+    }
+  }
+
+  // The next live item is the new start item: the current live item was removed or moved further
+  // back. Parking it is always a minimal choice: any item following it in the live collection can
+  // follow the new start item.
+  if (
+    startIdx < liveEndIdx &&
+    (parked === undefined || !parked.has(liveStartKey)) &&
+    Object.is(trackByFn(startIdx + 1, liveCollection.at(startIdx + 1)), newStartKey)
+  ) {
+    return EDGE_REMOVED;
+  }
+  return EDGE_NONE;
 }
 
 /**
@@ -154,69 +257,46 @@ export function reconcile<T, V>(
     }
 
     // compare from the end, consume the whole matching tail at once
-    const prevLiveEndIdx = liveEndIdx;
-    while (liveEndIdx >= liveStartIdx && newEndIdx >= liveStartIdx) {
-      const newEndValue = newItems[newEndIdx];
-      const isEndMatching = valuesMatching(
-        liveEndIdx,
-        liveCollection.at(liveEndIdx),
-        newEndIdx,
-        newEndValue,
-        trackByFn,
-      );
-      if (isEndMatching === 0) {
+    const matchedAtEnd = matchFromEnd(
+      liveCollection,
+      newItems,
+      trackByFn,
+      liveStartIdx,
+      liveEndIdx,
+      newEndIdx,
+    );
+    if (matchedAtEnd > 0) {
+      liveEndIdx -= matchedAtEnd;
+      newEndIdx -= matchedAtEnd;
+      if (liveStartIdx > liveEndIdx || liveStartIdx > newEndIdx) {
         break;
       }
-      if (isEndMatching < 0) {
-        liveCollection.updateValue(liveEndIdx, newEndValue);
-      }
-      liveEndIdx--;
+    }
+
+    // detect swaps, single moves and removals at the ends of the unmatched part
+    const edgeOperation = reconcileEdges(
+      liveCollection,
+      newItems,
+      trackByFn,
+      liveStartIdx,
+      liveEndIdx,
+      newEndIdx,
+      parked,
+    );
+    if (edgeOperation === EDGE_SWAPPED) {
       newEndIdx--;
-    }
-    if (liveEndIdx !== prevLiveEndIdx) {
+      liveEndIdx--;
+      liveStartIdx++;
       continue;
-    }
-
-    // Detect swaps and moves. The live end item is the new start item: moving it is minimal
-    // only if another item is confirmed to stay, otherwise the window solve below handles it.
-    const liveStartKey = trackByFn(liveStartIdx, liveStartValue);
-    const newStartKey = trackByFn(liveStartIdx, newStartValue);
-    const liveEndKey = trackByFn(liveEndIdx, liveCollection.at(liveEndIdx));
-    if (Object.is(newStartKey, liveEndKey) && liveStartIdx < newEndIdx) {
-      const newEndValue = newItems[newEndIdx];
-      const newSecondKey = trackByFn(liveStartIdx + 1, newItems[liveStartIdx + 1]);
-      if (Object.is(trackByFn(newEndIdx, newEndValue), liveStartKey)) {
-        // swap on both ends: minimal if the ends are adjacent or the item after the start stays
-        if (
-          liveEndIdx - liveStartIdx === 1 ||
-          Object.is(trackByFn(liveStartIdx + 1, liveCollection.at(liveStartIdx + 1)), newSecondKey)
-        ) {
-          liveCollection.swap(liveStartIdx, liveEndIdx);
-          liveCollection.updateValue(liveEndIdx, newEndValue);
-          liveCollection.updateValue(liveStartIdx, newStartValue);
-          newEndIdx--;
-          liveEndIdx--;
-          liveStartIdx++;
-          continue;
-        }
-      } else if (Object.is(liveStartKey, newSecondKey)) {
-        // the live end item moves forward, the live start item stays right after it
-        liveCollection.move(liveEndIdx, liveStartIdx);
-        liveCollection.updateValue(liveStartIdx, newStartValue);
-        liveStartIdx++;
-        continue;
-      }
-    }
-
-    // The next live item is the new start item: the current live item was removed or moved
-    // further back. Park it, it is either re-attached or destroyed at the end. This is always a
-    // minimal choice: any item following it in the live collection can follow the new start item.
-    if (
-      liveStartIdx < liveEndIdx &&
-      (parked === undefined || !parked.has(liveStartKey)) &&
-      Object.is(trackByFn(liveStartIdx + 1, liveCollection.at(liveStartIdx + 1)), newStartKey)
-    ) {
-      (parked ??= new Map()).set(liveStartKey, liveCollection.detach(liveStartIdx));
+    } else if (edgeOperation === EDGE_MOVED) {
+      liveStartIdx++;
+      continue;
+    } else if (edgeOperation === EDGE_REMOVED) {
+      // Park the item, it is either re-attached or destroyed at the end.
+      (parked ??= new Map()).set(
+        trackByFn(liveStartIdx, liveStartValue),
+        liveCollection.detach(liveStartIdx),
+      );
       liveEndIdx--;
       continue;
     }
